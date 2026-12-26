@@ -621,7 +621,8 @@ void D3D11Component::fc5_end_headset_frame(VR* vr, ID3D11DeviceContext* ctx, boo
                 hud_layer.subImage.imageRect.extent = {(int32_t)sc.width, (int32_t)sc.height};
                 hud_layer.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
                 hud_layer.pose.position = {0.0f, vr->m_fc5_hud_height, -vr->m_fc5_hud_distance};
-                if (sc.handle != XR_NULL_HANDLE && hud_layer.size.width > 0.0f) {
+                // A skipped or failed first copy leaves no released image to submit.
+                if (sc.handle != XR_NULL_HANDLE && hud_layer.size.width > 0.0f && m_openxr.ever_acquired(hud_index)) {
                     quad_layers.push_back((XrCompositionLayerBaseHeader*)&hud_layer);
                     VR::s_fc5_hud_submits++;
                     static int hud_logs = 0;
