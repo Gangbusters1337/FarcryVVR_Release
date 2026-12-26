@@ -244,7 +244,7 @@ private:
     bool m_is_ui_focused{false};
     bool m_cursor_state{false};
     bool m_cursor_state_changed{true};
-    bool m_ui_option_transparent{true};
+    bool m_ui_option_transparent{false};
     bool m_ui_passthrough{false};
 
     CustomMenu m_custom_menu{};
