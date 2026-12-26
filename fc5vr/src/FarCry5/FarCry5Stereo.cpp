@@ -1,3 +1,5 @@
+#include "FarCry5DesktopInput.h"
+#include "mods/VRConfig.hpp"
 #include "FarCry5OfxrControl.h"
 #include "FarCry5VodkaStyle.h"
 #include "FarCry5MemScan.h"
@@ -1372,7 +1374,7 @@ namespace
     bool hotkey(int vk)
     {
         const bool pressed = (GetAsyncKeyState(vk) & 1) != 0;   // read anyway: the "pressed since" bit is consumed
-        return pressed && foreground_is_game() && !Framework::s_fc5_test_mode.load();
+        return pressed && fc5::desktop::keyboard() && foreground_is_game() && !Framework::s_fc5_test_mode.load();
     }
 }
 
@@ -12287,7 +12289,15 @@ void FarCry5Stereo::start_window_thread()
 
 void FarCry5Stereo::on_present()
 {
-    fc5::ofxr::update(g_framework->is_drawing_ui());
+    // Keep the controller menu authoritative even if the bridge lease is unavailable.
+    const bool bridge_menu = fc5::ofxr::update(g_framework->is_drawing_ui());
+    if (auto* runtime = VR::get()->get_runtime(); runtime && runtime->is_openvr()) {
+        fc5::desktop::xr_focus(runtime->ready());
+        fc5::desktop::xr_render(runtime->ready());
+    }
+    fc5::desktop::frame(g_framework->get_window(), g_framework->is_drawing_ui(),
+                        m_ofxr_menu_open.load() || bridge_menu, VRConfig::get()->is_always_show_cursor(),
+                        Framework::s_fc5_hold_cursor.load());
     start_window_thread();
     if (m_stereo_trace > 0) {
         // Counted down here too: with same-frame stereo none of the recorder steps that count it down run.
@@ -18385,8 +18395,10 @@ namespace
     void send_mouse(int dx, int dy, bool click_down, bool click_up)
     {
         if (Framework::s_fc5_free_cursor.load()) return;   // ofxrmenu: OFXR's menu is open, the mouse is its own (FarCry5Stereo.h)
+        if (!fc5::desktop::mouse_aim()) return;
         INPUT in{};
         in.type = INPUT_MOUSE;
+        in.mi.dwExtraInfo = fc5::desktop::synthetic_mouse;
         if (dx != 0 || dy != 0) {
             in.mi.dx      = dx;
             in.mi.dy      = dy;
@@ -18395,6 +18407,7 @@ namespace
         }
         if (click_down || click_up) {
             INPUT c{};
+            c.mi.dwExtraInfo = fc5::desktop::synthetic_mouse;
             c.type       = INPUT_MOUSE;
             c.mi.dwFlags = click_down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
             SendInput(1, &c, sizeof(INPUT));
@@ -19605,7 +19618,7 @@ void FarCry5Stereo::motion_post_present(float dt)
                 // the eyes at once.
                 const bool stick_ok = !m_stick_aim.load() || (m_snap_stick.load() && !m_stick_auto.load());
                 if (turret_turn) m_mt_stick_frame = m_frame.load();
-                const bool sync = !turret_turn && !ride_turn && m_snap_sync.load() && m_snap_sync_pend == 0.0f && (!m_split_on || ready_only) && stick_ok && m_mo.valid &&
+                const bool sync = fc5::desktop::mouse_aim() && !turret_turn && !ride_turn && m_snap_sync.load() && m_snap_sync_pend == 0.0f && (!m_split_on || ready_only) && stick_ok && m_mo.valid &&
                                   m_player_views_last_frame != 0 && foreground_is_game() && std::chrono::steady_clock::now() >= m_aim_paused_until &&
                                   !(m_aim_pause.load()) && !headlook_active() && !(m_pop_hold.load() && m_pop_frozen.load());
                 if (sync) {
@@ -20865,6 +20878,7 @@ fc5::gesture::Output FarCry5Stereo::gesture_poll(bool weapon_grip, bool other_gr
             INPUT k{};
             k.type       = INPUT_KEYBOARD;
             k.ki.wScan   = scan;
+            if (!fc5::desktop::mouse_aim()) return; // [FCVVR-ENHANCED] Only gate the press.
             k.ki.dwFlags = KEYEVENTF_SCANCODE;
             SendInput(1, &k, sizeof(INPUT));
             Sleep(120);
@@ -22134,6 +22148,7 @@ void FarCry5Stereo::popup_esc_tap()
         INPUT in{};
         in.type       = INPUT_KEYBOARD;
         in.ki.wScan   = 0x01;   // Esc
+        if (!fc5::desktop::mouse_aim()) return; // [FCVVR-ENHANCED]
         in.ki.dwFlags = KEYEVENTF_SCANCODE;
         SendInput(1, &in, sizeof(INPUT));
         Sleep(120);
@@ -23024,7 +23039,7 @@ void FarCry5Stereo::update_menu_screen()
     // that closes it (B, Back, Start; keyboard Esc or M) about when its shaders stopped, or the first-person pass back for 0.5 s
     // (play on foot). Its size is no sign: 1920x1080 in the headset that night, the play size in the simulator.
     const int frame = m_frame.load();
-    if (m_map_close_press.exchange(false) || (foreground_is_game() && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || (GetAsyncKeyState('M') & 0x8000))))
+    if (m_map_close_press.exchange(false) || (fc5::desktop::keyboard() && foreground_is_game() && ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || (GetAsyncKeyState('M') & 0x8000))))
         m_map_close_frame = frame;
     if (map_seen) {
         m_map_held        = false;
@@ -26512,7 +26527,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
     };
     // Controllers: the right trigger clicks like A (OverlayComponent sends one button state for both), the right stick scrolls.
 
-    fc5::ofxr::draw_header(VR::get()->is_hmd_active());
+    fc5::ofxr::draw_header(fc5::desktop::xr_active());
     const auto origin = ImGui::GetWindowPos();
     if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(origin, { ImGui::GetCursorScreenPos().x - 6, origin.y + 62 })) {
         ImGui::BeginTooltip();
@@ -30563,7 +30578,7 @@ void FarCry5Stereo::wheel_mouse_tick()
     constexpr int   kWmMax     = 3000;   // counts pushed along one direction at most
     constexpr float kWmTurnDeg = 25.0f;
     const int  mode = m_wheel_mouse.load();
-    const bool open = m_wheel_open.load() && mode != 0;
+    const bool open = fc5::desktop::mouse_aim() && m_wheel_open.load() && mode != 0;
     if (!open) {
         if (m_wm_was) {
             spdlog::info("[Motion] wheelmouse: {} mouse sends while the wheel was open (cursor pushed to ({:+d}, {:+d}) counts){}", m_wm_sends, m_wm_x, m_wm_y,

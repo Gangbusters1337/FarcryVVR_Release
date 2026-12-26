@@ -1,3 +1,4 @@
+#include "FarCry5DesktopInput.h"
 #include "FarCry5OfxrControl.h"
 #include <algorithm>
 #include <chrono>
@@ -131,6 +132,7 @@ VRRuntime::Error OpenXR::synchronize_frame(int frame) {
 
     this->end_profile("xrWaitFrame");
     // [FCVVR-ENHANCED] Never infer panel Hz from OFXR's paced wait period.
+    fc5::desktop::xr_render(result == XR_SUCCESS && pipeline_state.frame_state.shouldRender == XR_TRUE);
     static thread_local ULONGLONG next_rate{};
     if (result == XR_SUCCESS && GetTickCount64() >= next_rate) {
         next_rate = GetTickCount64() + 1000;
@@ -638,9 +640,15 @@ VRRuntime::Error OpenXR::consume_events(std::function<void(void*)> callback) {
             callback(&edb);
         }
 
+        // [FCVVR-ENHANCED] Event layout also works with the pinned older SDK.
+        if (int(bh->type) == fc5::desktop::presence_changed) {
+            const auto* wear = reinterpret_cast<const fc5::desktop::PresenceEvent*>(&edb);
+            if (wear->session == session) fc5::desktop::xr_presence(wear->present == XR_TRUE);
+        }
         if (bh->type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto ev = (XrEventDataSessionStateChanged*)&edb;
             this->session_state = ev->state;
+            if (ev->session == session) fc5::desktop::xr_focus(ev->state == XR_SESSION_STATE_FOCUSED); // [FCVVR-ENHANCED]
 
             spdlog::info("VR: XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED {}", ev->state);
             spdlog::default_logger()->flush();   // fc5vr: a quit often follows a focus change; the buffered log keeps its last second
@@ -921,6 +929,7 @@ void OpenXR::destroy() {
             xrEndSession(this->session);
         }
 
+        fc5::desktop::xr_reset(false);
         fc5::ofxr::refresh_rate(0);
         xrDestroySession(this->session);
     }

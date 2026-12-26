@@ -1,5 +1,5 @@
 #include "FarCry5OfxrControl.h"
-#include <Windows.h>
+#include "FarCry5DesktopInput.h"
 #include "FarCry5VodkaStyle.h"
 #include <ShlObj.h>
 #include <algorithm>
@@ -366,6 +366,7 @@ void draw_controls() {
         else hud=visible; // Standalone measurements for this run, no IPC.
     }
     ImGui::EndDisabled();
+    desktop::draw_controls();
     if ((enabled || state.enabled || hud) &&
         vodka::begin_drawer("##generation","Frame generation & HUD details",false)) {
         if (enabled || state.enabled) {

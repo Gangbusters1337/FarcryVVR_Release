@@ -2,6 +2,8 @@
 // test function and exercise the real adapters with controlled receivers.
 #include <Windows.h>
 #include <ShlObj.h>
+#include "../fc5vr/extern/vrframework/src/DInputHook.cpp"
+#include "../fc5vr/src/FarCry5/FarCry5DesktopInput.cpp"
 #include "../fc5vr/src/FarCry5/FarCry5OfxrControl.cpp"
 #include <imgui_internal.h>
 #include <cassert>
@@ -10,8 +12,125 @@
 #include <fstream>
 #include <regex>
 
+namespace fc5::desktop {
+static int calls, releases;
+static DWORD type=DI8DEVTYPE_KEYBOARD;
+static HRESULT WINAPI info(void*,DIDEVICEINSTANCEW* object) {
+    object->dwDevType=type;
+    return DI_OK;
+}
+static HRESULT WINAPI unacquire(void*) { ++releases; return DI_OK; }
+static HRESULT WINAPI read_queue(void*,DWORD stride,DIDEVICEOBJECTDATA* out,DWORD* count,DWORD mode) {
+    ++calls;
+    assert(stride==sizeof(*out) && *count==3 && (mode==DIGDD_PEEK || mode==0));
+    out[0]={33,0x80,321,42,567};
+    out[1]={33,0,322,43,568};
+    *count=2;
+    return DI_BUFFEROVERFLOW;
+}
+static int forwarded,layer_calls;
+extern "C" BOOL WINAPI fixture_entry(int,int);
+extern "C" BOOL WINAPI fixture_layer(int x,int y) { ++layer_calls; return x+y; }
+static HRESULT WINAPI read_state(void*,DWORD bytes,void* out) {
+    std::memset(out,0x55,bytes);
+    return DI_OK;
+}
+static DWORD cooperation;
+static HRESULT WINAPI set_level(void*, HWND, DWORD mode) { cooperation=mode; return DI_OK; }
+static HRESULT WINAPI take(void*) { return DI_NOEFFECT; }
+static BOOL WINAPI pass_clip(const RECT*) { ++forwarded; return TRUE; }
+__declspec(noinline) static BOOL WINAPI inner(int x,int y) { ++forwarded; return x+y; }
+static void hooks() {
+    int creations=0;
+    int pos{},phys{};
+    auto fake=[&](void* target,void*,void** original,const char*) {
+        ++creations;
+        *original=target;
+        return true;
+    };
+    install_positions(&pos,&pos,fake);
+    assert(creations==1 && originals[1]==&pos && originals[1]==originals[0]);
+    install_positions(&pos,&phys,fake);
+    assert(creations==3 && originals[0]==&pos && originals[1]==&phys);
+    // OFXR owns its pointer. Only the game imports honor upstream's cursor hold switch.
+    flags=F10;
+    assert(game_warp(Source::Position,nullptr));
+    flags=F10 | HoldCursor;
+    assert(!game_warp(Source::Position,nullptr));
+    assert(!suppress(Source::Position,nullptr));
+    flags=Manual;
+    assert(manual_release());
+    game = reinterpret_cast<HWND>(1);
+    for (bool menu : {false,true}) {
+        for (auto msg : {WM_CLOSE,WM_SYSCOMMAND,WM_DESTROY,WM_NCDESTROY,WM_QUIT,WM_QUERYENDSESSION,WM_ENDSESSION})
+            assert(message(game.load(),msg,SC_CLOSE,0,menu)==Route::Pass);
+        assert(message(game.load(),WM_SYSKEYDOWN,VK_F4,0,menu)==Route::Pass);
+    }
+    game = nullptr;
+    void* table[16]{};
+    table[8]=reinterpret_cast<void*>(&unacquire);
+    table[15]=reinterpret_cast<void*>(&info);
+    auto self=table;
+    entries[Data][0].original=reinterpret_cast<void*>(&read_queue);
+    flags=Focus | Render | F11;
+    assert(xr_active());
+    flags=Focus | Render | Absent;
+    assert(!xr_active());
+    flags=0;
+    for (DWORD mode:{DWORD(DIGDD_PEEK),DWORD(DIGDD_PEEK),DWORD(0)}) {
+        DWORD n=3;
+        DIDEVICEOBJECTDATA out[3]{};
+        assert(data<0>(&self,sizeof(out[0]),out,&n,mode)==DI_BUFFEROVERFLOW);
+        assert(n==2 && !out[0].dwData && !out[1].dwData && out[0].uAppData==567 && out[1].dwSequence==43);
+        if (mode==DIGDD_PEEK) assert(!releases);
+    }
+    assert(calls==3 && !releases);
+    entries[State][0].original=reinterpret_cast<void*>(&read_state);
+    entries[Cooperative][0].original=reinterpret_cast<void*>(&set_level);
+    entries[Acquire][0].original=reinterpret_cast<void*>(&take);
+    BYTE buffer[256]{};
+    for (auto dev : {DI8DEVTYPE_MOUSE,DI8DEVTYPE_KEYBOARD,DI8DEVTYPE_GAMEPAD,DI8DEVTYPE_JOYSTICK}) {
+        type=dev;
+        const bool gate=dev==DI8DEVTYPE_MOUSE || dev==DI8DEVTYPE_KEYBOARD;
+        const DWORD size=dev==DI8DEVTYPE_MOUSE ? sizeof(DIMOUSESTATE2) : 256;
+        int previous=releases;
+        assert(state<0>(&self,size,buffer)==DI_OK);
+        assert(buffer[0]==(gate ? 0 : 0x55));
+        assert(acquire<0>(&self)==(gate ? DIERR_OTHERAPPHASPRIO : DI_NOEFFECT));
+        assert(cooperative<0>(&self,nullptr,DISCL_EXCLUSIVE|DISCL_BACKGROUND)==DI_OK);
+        assert(cooperation==DWORD(DISCL_EXCLUSIVE|(gate ? DISCL_FOREGROUND : DISCL_BACKGROUND)));
+        assert(gate || previous==releases);
+    }
+    // A prior layer's relative jump is relocated into our trampoline.
+    assert(*reinterpret_cast<BYTE*>(&fixture_entry)==0xe9);
+    assert(install_input_hook(reinterpret_cast<void*>(&fixture_entry),reinterpret_cast<void*>(&set_physical),&originals[1],"existing jump"));
+    assert(fixture_entry(3,4)==TRUE && layer_calls==0);
+    flags=F10;
+    assert(fixture_entry(3,4)==7 && layer_calls==1);
+    flags=0;
+    originals[2]=reinterpret_cast<void*>(&pass_clip);
+    RECT rectangle{10,10,90,90};
+    assert(clip(&rectangle) && !forwarded);
+    assert(clip(nullptr) && forwarded==1);
+    flags=F10;
+    assert(clip(&rectangle) && forwarded==2);
+    forwarded=0;
+    flags=0;
+    // In the opposite order an outer layer may consume, or forward once.
+    assert(install_input_hook(reinterpret_cast<void*>(&inner),reinterpret_cast<void*>(&set_pos),&originals[0],"fixture"));
+    auto volatile call=&inner;
+    auto outer=[&](bool consume) { return consume ? TRUE : call(2,3); };
+    assert(outer(false)==TRUE && forwarded==0);
+    flags=F10;
+    assert(outer(true)==TRUE && forwarded==0);
+    assert(outer(false)==5 && forwarded==1);
+    flags=0;
+}
+}
+
 int main() {
     _set_error_mode(_OUT_TO_STDERR);
+    fc5::desktop::hooks();
     namespace ui=fc5::vodka;
     namespace xr=fc5::ofxr;
     auto* ctx=ImGui::CreateContext();
@@ -200,11 +319,18 @@ int main() {
             xr::draw_controls();
             assert(ui::font_scale()==1 && ImGui::GetFontSize()==38);
             if (size.x>=1040 && body->Size.y>=270) {
-                for (int j=0;j<2;++j) check_switch(body->DrawList,{p.x,p.y+90*j},width);
-                details_row={p.x+50,p.y+2*90+40};
+                for (int j=0;j<3;++j) check_switch(body->DrawList,{p.x,p.y+90*j},width);
+                // The desktop input pill must clear both the label and the track.
+                const float y=p.y+180;
+                const auto badge=bounds(body->DrawList,IM_COL32(0,240,255,31),y+16,y+64);
+                if (!badge.IsInverted() && badge.GetWidth()<width*.5f) {
+                    assert(badge.Min.x>p.x+20+ImGui::CalcTextSize("Release desktop input").x);
+                    assert(badge.Max.x<p.x+width-114);
+                }
+                details_row={p.x+50,p.y+3*90+40};
                 details=ImGui::GetStateStorage()->GetBool(ImGui::GetID("##generation"));
-                if (!details) assert(ImGui::GetCursorScreenPos().y==p.y+(enabled ? 3 : 2)*90);
-                else assert(ImGui::GetCursorScreenPos().y>p.y+3*90);
+                if (!details) assert(ImGui::GetCursorScreenPos().y==p.y+(enabled ? 4 : 3)*90);
+                else assert(ImGui::GetCursorScreenPos().y>p.y+4*90);
                 const auto stripes=bounds(body->DrawList,IM_COL32(255,255,255,7),p.y+90,p.y+170);
                 assert(stripes.GetWidth()>width-4);
             }
@@ -348,7 +474,7 @@ int main() {
     const auto growing=ui::fit_height(780);
     assert(growing>420 && growing<780);
     for (int i=0;i<60;++i) ui::fit_height(780);
-    assert(ui::fit_height(780)==648);
+    assert(ui::fit_height(780)==738);
     assert(ui::fit_height(360)==360);
     frame(11); frame();
     assert(!details);
@@ -392,5 +518,5 @@ int main() {
     click(close);
     assert(!open);
     ImGui::DestroyContext();
-    std::puts("Single-column Vice Glass interaction, geometry and HUD passed");
+    std::puts("Detour, DirectInput PEEK, single-column Vice Glass interaction, geometry and HUD passed");
 }

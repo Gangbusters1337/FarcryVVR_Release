@@ -17,7 +17,6 @@ class Mods;
 
 #include "D3D11Hook.hpp"
 #include "D3D12Hook.hpp"
-#include "DInputHook.hpp"
 #include "WindowsMessageHook.hpp"
 #include "math/Math.hpp"
 
@@ -87,8 +86,6 @@ public:
     void on_d3d12_create_render_target_view(ID3D12Device* device, ID3D12Resource* pResource, 
         const D3D12_RENDER_TARGET_VIEW_DESC* pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor);
 
-    void patch_set_cursor_pos();
-    void remove_set_cursor_pos_patch();
 
     bool on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_param);
     void post_message(UINT message, WPARAM w_param, LPARAM l_param);
@@ -268,7 +265,6 @@ private:
     std::mutex m_input_mutex{};
     std::recursive_mutex m_config_mtx{};
     std::recursive_mutex m_imgui_mtx{};
-    std::recursive_mutex m_patch_mtx{};
 
     HWND m_wnd{0};
     HMODULE m_game_module{0};
@@ -276,13 +272,12 @@ private:
     float m_accumulated_mouse_delta[2]{};
     float m_mouse_delta[2]{};
     std::array<uint8_t, 256> m_last_keys{0};
+    unsigned m_imgui_mouse_buttons{};
     std::unique_ptr<D3D11Hook> m_d3d11_hook{};
     std::unique_ptr<D3D12Hook> m_d3d12_hook{};
     std::unique_ptr<WindowsMessageHook> m_windows_message_hook;
-    std::unique_ptr<DInputHook> m_dinput_hook;
     std::unique_ptr<XInputHook> m_xinput_hook{};
     std::shared_ptr<spdlog::logger> m_logger;
-    Patch::Ptr m_set_cursor_pos_patch{};
 
     std::string m_error{""};
 

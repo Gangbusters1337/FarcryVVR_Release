@@ -1,3 +1,4 @@
+#include "FarCry5DesktopInput.h"  // [FCVVR-ENHANCED]
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -635,7 +636,6 @@ void Framework::on_frame_d3d12() {
 #ifdef HOOK_XINPUT
         initialize_xinput_hook();
 #endif
-        // initialize_dinput_hook();
     }
 
     auto device = m_d3d12_hook->get_device();
@@ -819,31 +819,6 @@ void Framework::on_reset() {
     m_initialized = false;
 }
 
-void Framework::patch_set_cursor_pos() {
-    std::scoped_lock _{ m_patch_mtx };
-
-    if (m_set_cursor_pos_patch.get() == nullptr) {
-        // Make SetCursorPos ret early
-        const auto set_cursor_pos_addr = (uintptr_t)GetProcAddress(GetModuleHandleA("user32.dll"), "SetCursorPos");
-
-        if (set_cursor_pos_addr != 0) {
-            spdlog::info("Patching SetCursorPos");
-            m_set_cursor_pos_patch = Patch::create(set_cursor_pos_addr, {0xC3});
-        }
-    }
-}
-
-void Framework::remove_set_cursor_pos_patch() {
-    std::scoped_lock _{ m_patch_mtx };
-
-    if (m_set_cursor_pos_patch.get() != nullptr) {
-        spdlog::info("Removing SetCursorPos patch");
-    }
-
-    m_set_cursor_pos_patch.reset();
-}
-
-
 void Framework::on_screen_to_client(auto result, auto wnd, auto point) {
     static auto vr = VR::get();
 
@@ -925,29 +900,28 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
     }
 
     bool is_mouse_moving{false};
+    unsigned button{};
+    bool button_up{};
     switch (message) {
-    case WM_LBUTTONDOWN:
-        m_last_keys[VK_LBUTTON] = true;
-        break;
-    case WM_LBUTTONUP:
-        m_last_keys[VK_LBUTTON] = false;
-        break;
-    case WM_RBUTTONDOWN:
-        m_last_keys[VK_RBUTTON] = true;
-        break;
-    case WM_RBUTTONUP:
-        m_last_keys[VK_RBUTTON] = false;
-        break;
-    case WM_MBUTTONDOWN:
-        m_last_keys[VK_MBUTTON] = true;
-        break;
-    case WM_MBUTTONUP:
-        m_last_keys[VK_MBUTTON] = false;
-        break;
+    case WM_LBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_LBUTTONDOWN: m_last_keys[VK_LBUTTON] = !button_up; [[fallthrough]];
+    case WM_LBUTTONDBLCLK: button = MK_LBUTTON; break;
+    case WM_RBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_RBUTTONDOWN: m_last_keys[VK_RBUTTON] = !button_up; [[fallthrough]];
+    case WM_RBUTTONDBLCLK: button = MK_RBUTTON; break;
+    case WM_MBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_MBUTTONDOWN: m_last_keys[VK_MBUTTON] = !button_up; [[fallthrough]];
+    case WM_MBUTTONDBLCLK: button = MK_MBUTTON; break;
+    case WM_XBUTTONUP: button_up = true; [[fallthrough]];
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: button = HIWORD(w_param) == XBUTTON1 ? MK_XBUTTON1 : MK_XBUTTON2; break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         const auto menu_key = VRConfig::get()->get_menu_key()->value();
 
+        // [FCVVR-ENHANCED] Preserve F11 and its key-binding editor. Ignore
+        // released desktop presses before they can become framework hotkeys.
+        if (w_param >= m_last_keys.size() || GetForegroundWindow() != wnd ||
+            (!m_draw_ui && w_param != menu_key && !fc5::desktop::keyboard())) return false;
         if (w_param == menu_key && !m_last_keys[w_param] && !s_fc5_test_mode.load()) {
             std::lock_guard _{m_input_mutex};
             set_draw_ui(!m_draw_ui);
@@ -959,7 +933,7 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
     }
     case WM_KEYUP:
     case WM_SYSKEYUP:
-        m_last_keys[w_param] = false;
+        if (w_param < m_last_keys.size()) m_last_keys[w_param] = false;
         break;
     case WM_KILLFOCUS:
         std::fill(std::begin(m_last_keys), std::end(m_last_keys), false);
@@ -970,12 +944,10 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
             uint32_t size = sizeof(RAWINPUT);
             RAWINPUT raw{};
 
-            // obtain size
-            GetRawInputData((HRAWINPUT)l_param, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
-
+            // [FCVVR-ENHANCED] Keep the actual stack buffer capacity even for larger HID packets.
             auto result = GetRawInputData((HRAWINPUT)l_param, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER));
 
-            if (raw.header.dwType == RIM_TYPEMOUSE) {
+            if (result != UINT(-1) && raw.header.dwType == RIM_TYPEMOUSE && (m_draw_ui || fc5::desktop::keyboard())) {
                 m_accumulated_mouse_delta[0] += (float)raw.data.mouse.lLastX;
                 m_accumulated_mouse_delta[1] += (float)raw.data.mouse.lLastY;
 
@@ -1002,7 +974,19 @@ bool Framework::on_message(HWND wnd, UINT message, WPARAM w_param, LPARAM l_para
         break;
     }
 
-    ImGui_ImplWin32_WndProcHandler(wnd, message, w_param, l_param);
+    // The Win32 backend calls SetCapture/ReleaseCapture even for hidden UI.
+    // Pair each release with a down delivered to F11, including across close.
+    bool forward_to_imgui = true;
+    if (button) {
+        forward_to_imgui = button_up ? (m_imgui_mouse_buttons & button) != 0 : m_draw_ui;
+        if (button_up) m_imgui_mouse_buttons &= ~button;
+        else if (forward_to_imgui) m_imgui_mouse_buttons |= button;
+    }
+    if (forward_to_imgui) ImGui_ImplWin32_WndProcHandler(wnd, message, w_param, l_param);
+    // [FCVVR-ENHANCED] F11 sees input first. Releases bypass UI capture.
+    const auto route = fc5::desktop::message(wnd, message, w_param, l_param, m_draw_ui);
+    if (route == fc5::desktop::Route::Block) return false;
+    if (route == fc5::desktop::Route::Release) return true;
 
     {
         // If the user is interacting with the UI we block the message from going to the game.
@@ -1273,18 +1257,11 @@ void Framework::draw_ui() {
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 
     if (!m_draw_ui) {
-        // remove SetCursorPos patch (ofxrmenu: kept while OFXR's own menu is open, so the game does not hold the cursor in the middle)
-        if (!VRConfig::get()->is_always_show_cursor() && !s_fc5_hold_cursor.load()) {
-            remove_set_cursor_pos_patch();
-        } else {
-            patch_set_cursor_pos();
-        }
-
+        // [FCVVR-ENHANCED] Game imports honor Always Show Cursor. Leave OFXR's USER32 hook intact.
         m_is_ui_focused = false;
         if (m_last_draw_ui) {
-            m_windows_message_hook->window_toggle_cursor(m_cursor_state);
+            if (m_windows_message_hook) m_windows_message_hook->window_toggle_cursor(m_cursor_state);
         }
-        //m_dinput_hook->acknowledge_input();
         // ImGui::GetIO().MouseDrawCursor = false;
         m_fc5_notice_on = m_fc5_notice && m_error.empty() && m_game_data_initialized && m_fc5_notice();
         return;
@@ -1308,14 +1285,6 @@ void Framework::draw_ui() {
     } else {
         auto& style = ImGui::GetStyle();
         style.Alpha = 1.0f;
-    }
-
-    auto& io = ImGui::GetIO();
-
-    if (io.WantCaptureKeyboard) {
-        m_dinput_hook->ignore_input();
-    } else {
-        m_dinput_hook->acknowledge_input();
     }
 
     // ImGui::GetIO().MouseDrawCursor = true;
@@ -1706,12 +1675,6 @@ bool Framework::initialize() {
 #ifdef HOOK_XINPUT
         initialize_xinput_hook();
 #endif
-
-    if (m_first_frame) {
-        m_dinput_hook = std::make_unique<DInputHook>(m_wnd);
-    } else {
-        m_dinput_hook->set_window(m_wnd);
-    }
 
     if (m_first_frame) {
         m_first_frame = false;
