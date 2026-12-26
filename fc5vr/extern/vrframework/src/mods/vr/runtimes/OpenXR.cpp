@@ -1,3 +1,4 @@
+#include "FarCry5OfxrControl.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -129,6 +130,18 @@ VRRuntime::Error OpenXR::synchronize_frame(int frame) {
     s_fc5_last_wait_return = std::chrono::steady_clock::now();
 
     this->end_profile("xrWaitFrame");
+    // [FCVVR-ENHANCED] Never infer panel Hz from OFXR's paced wait period.
+    static thread_local ULONGLONG next_rate{};
+    if (result == XR_SUCCESS && GetTickCount64() >= next_rate) {
+        next_rate = GetTickCount64() + 1000;
+        PFN_xrGetDisplayRefreshRateFB get_rate{};
+        float hz{};
+        if (enabled_extensions.contains(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) &&
+            xrGetInstanceProcAddr(instance, "xrGetDisplayRefreshRateFB", reinterpret_cast<PFN_xrVoidFunction*>(&get_rate)) == XR_SUCCESS &&
+            get_rate && get_rate(session, &hz) == XR_SUCCESS)
+            fc5::ofxr::refresh_rate(hz);
+        else fc5::ofxr::refresh_rate(0);
+    }
 
     if (result != XR_SUCCESS) {
         spdlog::error("[VR] xrWaitFrame failed: {}", this->get_result_string(result));
@@ -908,6 +921,7 @@ void OpenXR::destroy() {
             xrEndSession(this->session);
         }
 
+        fc5::ofxr::refresh_rate(0);
         xrDestroySession(this->session);
     }
 

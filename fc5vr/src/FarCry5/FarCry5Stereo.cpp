@@ -1,3 +1,4 @@
+#include "FarCry5OfxrControl.h"
 #include "FarCry5VodkaStyle.h"
 #include "FarCry5MemScan.h"
 #include "FarCry5SessionLogs.h"
@@ -1383,7 +1384,7 @@ std::optional<std::string> FarCry5Stereo::on_initialize_d3d_thread()
         g_framework->set_custom_menu([](int phase, bool* open, const std::function<void()>& framework_items) { Get()->draw_menu(phase, open, framework_items); });
         // On the menu's layer while F11 is closed: loadpopup, else firstguntip's weapon tips (FarCry5FirstGun.cpp), else bodyik's calibration popup
         // and first-use welcome (FarCry5BodyIkDraw.cpp).
-        g_framework->set_fc5_notice([] { return fc5::loadpopup::draw() || fc5::firstgun::draw() || fc5::bodyik::popup_draw(); });
+        g_framework->set_fc5_notice([] { return fc5::loadpopup::draw() || fc5::firstgun::draw() || fc5::bodyik::popup_draw() || fc5::ofxr::draw_hud(); });
     }
     auto device = g_framework->get_d3d11_hook()->get_device();
     if (device == nullptr) {
@@ -2569,6 +2570,7 @@ void asm_diff_snapshot(ID3D11DeviceContext* ctx)
 uint8_t FarCry5Stereo::hk_frame(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
 {
     static auto& self = Get();
+    fc5::ofxr::game_frame(); // [FCVVR-ENHANCED] Count once before the additional right-eye call.
     // Game Lua (commands lua / luastatus): one queued line, on the game's own script thread, in play only.
     fc5::lua::frame_tick(self->m_player_views_last_frame != 0 && !self->m_menu_screen_on);
     fc5::lua::vehicle_query(self->m_veh_script.load());   // vehscript
@@ -12285,6 +12287,7 @@ void FarCry5Stereo::start_window_thread()
 
 void FarCry5Stereo::on_present()
 {
+    fc5::ofxr::update(g_framework->is_drawing_ui());
     start_window_thread();
     if (m_stereo_trace > 0) {
         // Counted down here too: with same-frame stereo none of the recorder steps that count it down run.
@@ -26509,7 +26512,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
     };
     // Controllers: the right trigger clicks like A (OverlayComponent sends one button state for both), the right stick scrolls.
 
-    ui::begin_shell({VR::get()->is_hmd_active(), "N/A", ui::muted, -1.f});
+    fc5::ofxr::draw_header(VR::get()->is_hmd_active());
     const auto origin = ImGui::GetWindowPos();
     if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(origin, { ImGui::GetCursorScreenPos().x - 6, origin.y + 62 })) {
         ImGui::BeginTooltip();
@@ -26616,6 +26619,7 @@ void FarCry5Stereo::draw_menu(int phase, bool* open, const std::function<void()>
     };
 
     if (page == 11) {
+        fc5::ofxr::draw_controls();
         if (ui::begin_drawer("##visuals", "Display & Sights", false)) {
             render_choice();                              // Display > Rendering
             reddot_choice();                              // Weapon > Sights
