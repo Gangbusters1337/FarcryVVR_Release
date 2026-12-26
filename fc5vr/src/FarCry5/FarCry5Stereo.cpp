@@ -19699,7 +19699,84 @@ void FarCry5Stereo::motion_post_present(float dt)
         static int tries = 0;
         if (tries < 5 && (tries == 0 || (m_frame.load() % 600) == 0)) { tries++; fc5::tobii::install(); }
     }
-    if (!m_mo.valid || !m_mo.ctrl_valid || m_player_views_last_frame == 0 || !foreground_is_game() || m_mo.frame != m_frame.load()) {
+    if (m_ofxr_menu_open.load() || g_framework->is_drawing_ui()) {
+        // Menu clicks never become shots, including on the pad-only path.
+        // ofxrmenu (FarCry5Stereo.h): OFXR's own menu is open and the mouse is its pointer: nothing is sent (no unanswered sends counted
+        // toward the aim pause or the stick-aim fallback); the aim catches up with the head when it closes.
+        m_fire_open = false;
+        m_trigger_was = false;
+        m_stick_x = m_stick_y = 0.0f;
+        m_last_sent_x = 0;
+        m_unanswered  = 0;
+        return;
+    }
+    // Discard pending mouse corrections on reacquisition, without dropping XR trigger edges.
+    static thread_local fc5::desktop::AimReentry reentry;
+    // Both paths publish the same edge and census to the virtual pad. Only
+    // normal aimed shots have a current camera sample for the aim-error log.
+    auto publish_fire = [&](bool trigger, bool fire, std::chrono::steady_clock::time_point now_t) {
+        if (fire && !m_fire_open) {
+            if (const int d = m_vel_arm.exchange(-1); d >= 0) m_vel_scan_at = m_frame.load() + d;   // velshot (bullet speed research)
+            if (m_fc_auto.load() && m_fire_census_shots.load() <= 0)   // firecensusauto: each weapon's first 2 shots, once per session
+                if (const uint32_t fs = m_weapon_sig.load(); fs != 0 && m_fc_auto_done.insert(fs).second) {
+                    m_fire_census       = 6;
+                    m_fire_census_shots = 2;
+                    spdlog::info("[Census] firecensusauto: weapon {}'s first 2 shots", fs);
+                }
+            if (const int n = m_fire_census.load(); n > 0 && m_fire_census_shots.load() > 0) {   // firecensus: the frames after this shot, both eyes
+                if (--m_fire_census_shots <= 0) m_fire_census = 0;
+                m_fc_from      = m_frame.load() + 1;
+                m_fc_to        = m_frame.load() + n;
+                m_fc_base_from = m_frame.load() + 70;   // baseline, about 0.8 s on (the scope and the Vector's sights were back after 0.5 s)
+                m_fc_base_to   = m_frame.load() + 73;
+                spdlog::info("[Census] firecensus: frames {}-{} after this shot, baseline frames {}-{} ({} more shots armed)", m_fc_from.load(), m_fc_to.load(),
+                             m_fc_base_from.load(), m_fc_base_to.load(), m_fire_census_shots.load());
+            }
+            fc5::bullet::note_shot_release(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now_t - m_trigger_since).count()), m_weapon_sig_frame);
+        }
+        if (trigger) fc5::bullet::note_player_fire();   // bulletspeed: shot code calls now are the player's
+        m_trigger_was = trigger;
+        m_fire_open   = fire;
+    };
+    const bool allowed = fc5::desktop::mouse_aim() && foreground_is_game();
+    const bool rebase = allowed && fc5::desktop::take_rebase();
+    const auto route = fc5::desktop::fire_route(fc5::desktop::xr_active(), allowed, rebase, m_trigger.load());
+    const bool mouse_allowed = route.send_mouse;
+    if (rebase) {
+        m_last_sent_x = m_unanswered = m_mouse_failures = m_pop_prev_dx = m_pop_unanswered = 0;
+        reentry.catching_up = true;
+        m_aim_catching_up = m_split_on = m_ev_aim_valid = false;
+        m_vaf_sent_deg = 0.f;
+        m_fast_sent_frame = -1;
+        m_wm_restart = true;
+        for (int i = 0; i < 4; ++i) { m_split_q_dx[i] = m_split_q_dy[i] = 0; m_split_q_res[i] = 1e9f; }
+        for (int i = 0; i < 32; ++i) m_tag_dx[i] = m_tag_dy[i] = 0;
+    }
+    if (route.use_pad_only) {
+        // No camera feedback is possible in the background. Never wait for
+        // an unsent correction or count one toward the stick fallback.
+        glm::vec3 unused{};
+        const auto now = std::chrono::steady_clock::now();
+        const bool fire = route.fire_open && !fc5::firstgun::showing() && !m_wheel_open.load() && !m_wheel_force.load() &&
+                          now >= m_wheel_until && !throw_dir_world(unused);
+        if (fire && !m_trigger_was) m_trigger_since = now;
+        publish_fire(fire, fire, now);
+        m_last_sent_x = m_unanswered = 0;
+        m_stick_x = m_stick_y = 0.f;
+        return;
+    }
+    if (!mouse_allowed) {
+        m_trigger_was = false;
+        m_fire_open = false;
+        return;
+    }
+    // A simulated press may have lost focus before its release. Defer the
+    // up event until the game owns mouse input again.
+    if (m_mouse_fire_down && !m_dbg_trigger.load()) {
+        send_mouse(0, 0, false, true);
+        m_mouse_fire_down = false;
+    }
+    if (!m_mo.valid || !m_mo.ctrl_valid || m_player_views_last_frame == 0 || m_mo.frame != m_frame.load()) {
         if (m_aim_why.load() > 0) {
             m_aim_why--;
             spdlog::info("[Motion] aim loop idle: motion valid {}, controller valid {}, player views {}, game in front {}, motion frame {} vs frame {}", m_mo.valid, m_mo.ctrl_valid,
@@ -19760,14 +19837,6 @@ void FarCry5Stereo::motion_post_present(float dt)
         m_last_sent_x = 0;
         return;
     }
-    if (m_ofxr_menu_open.load()) {
-        // ofxrmenu (FarCry5Stereo.h): OFXR's own menu is open and the mouse is its pointer: nothing is sent (no unanswered sends counted
-        // toward the aim pause or the stick-aim fallback); the aim catches up with the head when it closes.
-        m_stick_x = m_stick_y = 0.0f;
-        m_last_sent_x = 0;
-        m_unanswered  = 0;
-        return;
-    }
     if (fc5::firstgun::showing() && !head_look) {
         // firstguntip (FarCry5FirstGun.cpp): the game is paused under the weapon tips popup; its camera answers no mouse move, and 20 unanswered
         // sends in a row would count toward the stick-aim fallback. Nothing is sent; the aim catches up with the head when it closes.
@@ -19787,8 +19856,10 @@ void FarCry5Stereo::motion_post_present(float dt)
         m_stick_x = m_stick_y = 0.0f;
         m_last_sent_x = 0;
         m_unanswered  = 0;
-        m_fire_open   = m_trigger.load() || m_dbg_trigger.load();
-        m_trigger_was = m_fire_open;
+        const bool pressed = m_trigger.load() || m_dbg_trigger.load();
+        const auto now = std::chrono::steady_clock::now();
+        if (pressed && !m_trigger_was) m_trigger_since = now;
+        publish_fire(pressed, pressed, now);
         return;
     }
     wheel_mouse_tick();   // wheelmouse: the wheel's pick also through the mouse, for the game's keyboard-mode wheel
@@ -19798,7 +19869,7 @@ void FarCry5Stereo::motion_post_present(float dt)
         m_stick_x = m_stick_y = 0.0f;
         m_last_sent_x = 0;
         m_unanswered  = 0;
-        m_fire_open   = false;
+        publish_fire(false, false, std::chrono::steady_clock::now());
         return;
     }
     if ((m_in_vehicle.load() && !head_look && (m_veh_settle.load() > 0 || (m_veh_aircraft && m_veh_driving.load() && m_aircraft_guard.load()))) || exit_anim) {
@@ -20393,6 +20464,7 @@ void FarCry5Stereo::motion_post_present(float dt)
         dx = std::clamp(dx, -mx, mx);
         dy = std::clamp(dy, -mx, mx);
     }
+    reentry.limit(dx, dy, m_deg_per_count); // [FCVVR-ENHANCED] Before delay, prediction and accounting.
     // F3 (cmd aimonce, F11 Debug): both eyes come from one game frame and read the same game camera, so a correction
     // sent at both Presents of a pair answered one game frame's error twice (the game camera rocked every frame on the
     // headset; only the left eye's render, the game's own, saw that as camera motion). One send per pair.
@@ -20474,7 +20546,7 @@ void FarCry5Stereo::motion_post_present(float dt)
     }
     if (dx != 0 || dy != 0) m_aim_sends++;
     if (pair_end) popup_watch((mounted || fish_rod) ? 0 : dx);   // popupesc: did the camera answer the last send? (not at a mount's limit: mountedweapon; fishing: nor the rod's camera)
-    if (!m_mouse_drop.load()) send_mouse(dx, dy, false, false);   // mousedrop (test): the game "ignoring the mouse"
+    if (mouse_allowed && !m_mouse_drop.load()) send_mouse(dx, dy, false, false);   // mousedrop (test): the game "ignoring the mouse"
     m_mouse_sum_x += dx;
     record_send(dx, dy);
     walk_after_send();   // walkbasis: the walk turn counts this send (FarCry5Walk.cpp)
@@ -20541,7 +20613,6 @@ void FarCry5Stereo::motion_post_present(float dt)
         const float     hit = fc5::aim::last_hit();
         const glm::vec3 p   = m_mo.aim_origin + m_mo.barrel_dir * (hit > 0 ? hit : m_mo.converge);
         const glm::vec4 cl  = m_hist[0].cur_vrp * glm::vec4{ p - m_hist[0].cur_cam, 1.0f };
-        if (const int d = m_vel_arm.exchange(-1); d >= 0) m_vel_scan_at = m_frame.load() + d;   // velshot (bullet speed research)
         spdlog::info("[Motion] shot released{}: aim error {:.2f} deg after {} ms; barrel meets the scene at {:.2f} m, screen ({:.4f}, {:.4f})",
                      (mounted ? fmt::format(" (mounted weapon, no gate; the aim follows the {})", mounted_twohand_aim() ? "hands on the handles" : mounted_hand ? "controller" : "head") : std::string{}) +
                      (fast_open && !(err < m_fire_gate_deg.load()) ? fmt::format(" (firefast, {} frames after the swing)", m_frame.load() - m_fast_sent_frame) : std::string{}) +
@@ -20550,28 +20621,10 @@ void FarCry5Stereo::motion_post_present(float dt)
                               ? fmt::format(" (firewaitmax {} ms{})", wait_max_ms, m_stick_aim.load() ? ", stick aim" : "") : std::string{}), err,
                      std::chrono::duration_cast<std::chrono::milliseconds>(now_t - m_trigger_since).count(), hit, cl.w > 0 ? cl.x / cl.w * 0.5f + 0.5f : -1.0f,
                      cl.w > 0 ? 0.5f - cl.y / cl.w * 0.5f : -1.0f);
-        if (m_fc_auto.load() && m_fire_census_shots.load() <= 0)   // firecensusauto: each weapon's first 2 shots, once per session
-            if (const uint32_t fs = m_weapon_sig.load(); fs != 0 && m_fc_auto_done.insert(fs).second) {
-                m_fire_census       = 6;
-                m_fire_census_shots = 2;
-                spdlog::info("[Census] firecensusauto: weapon {}'s first 2 shots", fs);
-            }
-        if (const int n = m_fire_census.load(); n > 0 && m_fire_census_shots.load() > 0) {   // firecensus: the frames after this shot, both eyes
-            if (--m_fire_census_shots <= 0) m_fire_census = 0;
-            m_fc_from      = m_frame.load() + 1;
-            m_fc_to        = m_frame.load() + n;
-            m_fc_base_from = m_frame.load() + 70;   // baseline, about 0.8 s on (the scope and the Vector's sights were back after 0.5 s)
-            m_fc_base_to   = m_frame.load() + 73;
-            spdlog::info("[Census] firecensus: frames {}-{} after this shot, baseline frames {}-{} ({} more shots armed)", m_fc_from.load(), m_fc_to.load(),
-                         m_fc_base_from.load(), m_fc_base_to.load(), m_fire_census_shots.load());
-        }
-        fc5::bullet::note_shot_release(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now_t - m_trigger_since).count()), m_weapon_sig_frame);
     }
-    if (trigger) fc5::bullet::note_player_fire();   // bulletspeed: shot code calls now are the player's
-    m_trigger_was = trigger;
-    m_fire_open   = fire;
+    publish_fire(trigger, fire, now_t);
     // Flat test: the simulated trigger fires with the mouse button.
-    if (m_dbg_trigger.load() || m_mouse_fire_down) {
+    if (mouse_allowed && (m_dbg_trigger.load() || m_mouse_fire_down)) {
         if (fire && !m_mouse_fire_down) { send_mouse(0, 0, true, false); m_mouse_fire_down = true; }
         if (!fire && m_mouse_fire_down) { send_mouse(0, 0, false, true); m_mouse_fire_down = false; }
     }
@@ -21461,7 +21514,7 @@ void FarCry5Stereo::probe_tick()
     if (m_motion.load()) {
         spdlog::info("{} motion: body yaw {:.1f} deg, controller ({:.2f},{:.2f},{:.2f}) tracked {}, aim error {:.2f} deg, aim by {}, stick cmd ({:.2f},{:.2f}), trigger {}, fire open {}",
                      tag, glm::degrees(m_body_yaw), m_mo.ctrl_ref.x, m_mo.ctrl_ref.y, m_mo.ctrl_ref.z, m_mo.ctrl_valid, m_aim_err_deg, m_stick_aim.load() ? "stick" : "mouse",
-                     m_stick_x.load(), m_stick_y.load(), m_trigger.load(), m_fire_open);
+                     m_stick_x.load(), m_stick_y.load(), m_trigger.load(), m_fire_open.load());
         spdlog::info("{} camera copies: {} game-camera matrices replaced by the eye's in the last second (eye matrices {}); draws dropped by shader filter {}", tag,
                      std::exchange(m_mat_replaced, 0), m_eye_mats.load(), std::exchange(m_skipped_draws, 0));
         spdlog::info("{} impostors: {} buffers moved to the eye in the last second (eye impostors {}); far tree line drawn upright in the eye {} times (impostorup {}); constant buffers via UpdateSubresource {}", tag,
@@ -23119,27 +23172,27 @@ void FarCry5Stereo::update_menu_screen()
                 spdlog::info("[FC5] loadrecenter: back in play {} ({:.0f} m from the camera before the menu): recentring", m_played_once ? "somewhere else" : "for the first time", moved);
             }
             // loadpopup decides for itself, each frame (fc5::loadpopup::frame: the place from settled play, the popup once play has settled).
-            // focusfirst3d (no switch; author 9 Nov 12:52): a game window
-            // that lost the focus at start (the headset session starting, 9 Nov 13:45) never aims or fires, so on the first switch
-            // to 3D the game window is brought to the front once, if another window has it. On its own thread: the foreground
-            // window's thread is only attached for the call.
-            if (!m_played_once) {
+            // One opportunity at the first 3D transition. Do not follow a
+            // subsequent Alt+Tab or a manual release while the worker starts.
+            if (fc5::desktop::focus_first_3d(m_played_once, fc5::desktop::xr_active(),
+                                             fc5::desktop::manual_release(), foreground_is_game())) {
                 const HWND gw = g_framework->get_window();
-                if (gw && !foreground_is_game()) {
-                    std::thread([gw] {
-                        const HWND  fg    = GetForegroundWindow();
-                        const DWORD fg_th = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-                        const DWORD me_th = GetCurrentThreadId();
-                        const bool  att   = fg_th && fg_th != me_th && AttachThreadInput(me_th, fg_th, TRUE);
-                        if (IsIconic(gw)) ShowWindow(gw, SW_RESTORE);
-                        BringWindowToTop(gw);
-                        const BOOL ok = SetForegroundWindow(gw);
-                        if (att) AttachThreadInput(me_th, fg_th, FALSE);
-                        Sleep(300);
-                        spdlog::info("[Focus] focusfirst3d: the game window was not in front at the first switch to 3D: brought to the front ({}; in front now {})",
-                                     ok ? "done" : "refused", foreground_is_game());
-                    }).detach();
-                }
+                const HWND fg = GetForegroundWindow();
+                if (gw && fg != gw) std::thread([gw, fg] {
+                    if (!IsWindow(gw) || GetForegroundWindow() != fg || foreground_is_game() ||
+                        !fc5::desktop::xr_active() || fc5::desktop::manual_release()) {
+                        spdlog::info("[FCVVR-ENHANCED Input] focusfirst3d: skipped, input ownership changed");
+                        return;
+                    }
+                    const DWORD other = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+                    const DWORD self = GetCurrentThreadId();
+                    const bool attached = other && other != self && AttachThreadInput(self, other, TRUE);
+                    if (IsIconic(gw)) ShowWindow(gw, SW_RESTORE);
+                    BringWindowToTop(gw);
+                    const BOOL ok = SetForegroundWindow(gw);
+                    if (attached) AttachThreadInput(self, other, FALSE);
+                    spdlog::info("[FCVVR-ENHANCED Input] focusfirst3d: {} (foreground {})", ok ? "requested" : "refused", foreground_is_game());
+                }).detach();
             }
             if (!m_played_once) fc5::sessionlogs::play_started();   // sessionlogs off: only warnings and errors from here on
             m_played_once = true;

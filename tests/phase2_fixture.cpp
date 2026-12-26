@@ -149,6 +149,14 @@ int main() {
         return std::string(std::istreambuf_iterator<char>(stream),{});
     };
     auto menu=file(src/"FarCry5Stereo.cpp");
+    const auto motion=menu.find("void FarCry5Stereo::motion_post_present(");
+    const auto padOnly=menu.find("if (route.use_pad_only)",motion);
+    assert(padOnly!=std::string::npos && menu.find("if (m_ofxr_menu_open.load()",motion)<padOnly);
+    assert(menu.find("mounted || fish_rod || m_fire_open",padOnly)!=std::string::npos);
+    const auto pad=file(src.parent_path()/"ModConfig.cpp");
+    assert(pad.find("ofxr_menu_pad(")<pad.find("fc5::grapple::poll("));
+    assert(pad.find("if (!in_vehicle && !rope.active) pXinputGamepad->bRightTrigger")!=std::string::npos);
+    assert(pad.find("if (fish.rt) pXinputGamepad->bRightTrigger")!=std::string::npos);
     menu=menu.substr(menu.find("void FarCry5Stereo::draw_menu("));
     menu.resize(menu.find("\n}"));
     auto style=file(src/"FarCry5VodkaStyle.cpp");
