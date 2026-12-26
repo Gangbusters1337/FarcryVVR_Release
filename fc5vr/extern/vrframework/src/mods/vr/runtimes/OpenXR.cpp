@@ -901,7 +901,9 @@ void OpenXR::destroy() {
     std::scoped_lock _{sync_mtx};
 
     if (this->session != nullptr) {
-        if (this->session_ready) {
+        // Forced teardown can destroy a session directly. xrEndSession is
+        // legal only after STOPPING, even when the session is running.
+        if (this->session_ready && this->session_state == XR_SESSION_STATE_STOPPING) {
             xrEndSession(this->session);
         }
 

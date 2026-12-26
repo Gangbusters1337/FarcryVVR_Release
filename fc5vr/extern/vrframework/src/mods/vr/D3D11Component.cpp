@@ -1115,7 +1115,7 @@ std::optional<std::string> D3D11Component::OpenXR::create_swapchains() {
         uint32_t image_count{};
         auto result = xrEnumerateSwapchainImages(swapchain.handle, 0, &image_count, nullptr);
 
-        if (result != XR_SUCCESS) {
+        if (result != XR_SUCCESS || image_count == 0) {
             spdlog::error("[VR] Failed to enumerate swapchain images.");
             return "Failed to enumerate swapchain images.";
         }
@@ -1134,7 +1134,7 @@ std::optional<std::string> D3D11Component::OpenXR::create_swapchains() {
 
         result = xrEnumerateSwapchainImages(swapchain.handle, image_count, &image_count, (XrSwapchainImageBaseHeader*)&ctx.textures[0]);
 
-        if (result != XR_SUCCESS) {
+        if (result != XR_SUCCESS || image_count == 0) {
             spdlog::error("[VR] Failed to enumerate swapchain images after texture creation.");
             return "Failed to enumerate swapchain images after texture creation.";
         }
@@ -1189,7 +1189,7 @@ void D3D11Component::OpenXR::destroy_swapchains() {
 
     spdlog::info("[VR] Destroying swapchains.");
 
-    for (auto i = 0; i < this->contexts.size(); ++i) {
+    for (size_t i = 0; i < this->contexts.size() && i < (size_t)runtimes::OpenXR::SwapchainIndex::END; ++i) {
         auto& ctx = this->contexts[i];
 
         if(VR::get()->m_openxr->swapchains[i].handle) {
@@ -1201,7 +1201,9 @@ void D3D11Component::OpenXR::destroy_swapchains() {
             }
         }
         ctx.textures.clear();
-        VR::get()->m_openxr->swapchains[ctx.swapchain_index] = {};
+        // Unused depth slots and partially created contexts have index -1.
+        // Clear the same array element we inspected and destroyed above.
+        VR::get()->m_openxr->swapchains[i] = {};
     }
 
     this->contexts.clear();
